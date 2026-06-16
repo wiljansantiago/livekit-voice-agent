@@ -1,3 +1,4 @@
+import os
 import re
 import random
 import logging
@@ -14,14 +15,50 @@ from livekit.agents import (
     cli,
     llm,
     metrics,
+    stt as stt_pkg,
 )
 from livekit.agents.pipeline import AgentCallContext, VoicePipelineAgent
 from livekit.rtc import ParticipantKind
 from livekit.plugins import openai, deepgram, elevenlabs, silero, turn_detector
 
+import sixtydb
+
 
 load_dotenv(dotenv_path=".env.local")
 logger = logging.getLogger("voice-agent")
+
+# Provider selection (env-var switch). All providers stay available; pick one
+# at startup. STT: "deepgram" (default) | "60db".  TTS: "elevenlabs" (default) | "60db".
+STT_PROVIDER = os.environ.get("STT_PROVIDER", "deepgram").strip().lower()
+TTS_PROVIDER = os.environ.get("TTS_PROVIDER", "elevenlabs").strip().lower()
+_SIXTYDB_ALIASES = {"60db", "sixtydb", "60-db"}
+
+
+def _build_stt(participant: "ParticipantKind", vad) -> stt_pkg.STT:
+    """Return the configured STT, wrapping batch providers with a VAD-driven
+    StreamAdapter so they work in the streaming pipeline."""
+    if STT_PROVIDER in _SIXTYDB_ALIASES:
+        logger.info("using 60db STT")
+        # 60db STT is batch/HTTP -> adapt to the streaming pipeline via VAD
+        return stt_pkg.StreamAdapter(stt=sixtydb.STT(), vad=vad)
+
+    # default: Deepgram (true streaming STT)
+    dg_model = "nova-2-general"
+    if participant == ParticipantKind.PARTICIPANT_KIND_SIP:
+        # use a model optimized for telephony
+        dg_model = "nova-2-phonecall"
+    logger.info(f"using Deepgram STT ({dg_model})")
+    return deepgram.STT(model=dg_model)
+
+
+def _build_tts():
+    """Return the configured TTS provider."""
+    if TTS_PROVIDER in _SIXTYDB_ALIASES:
+        logger.info("using 60db TTS")
+        return sixtydb.TTS()
+
+    logger.info("using ElevenLabs TTS")
+    return elevenlabs.TTS()
 
 
 class AssistantFnc(llm.FunctionContext):
@@ -107,20 +144,17 @@ async def entrypoint(ctx: JobContext):
     logger.info(f"participant.name: {participant.name}")
     logger.info(f"participant.attributes: {participant.attributes}")
 
-    dg_model = "nova-2-general"
-    if participant.kind == ParticipantKind.PARTICIPANT_KIND_SIP:
-        # use a model optimized for telephony
-        dg_model = "nova-2-phonecall"
-
-    # This project is configured to use Deepgram STT, OpenAI LLM and ElevenLabs TTS plugins
+    # Providers are selected via STT_PROVIDER / TTS_PROVIDER env vars.
+    # Built-in: Deepgram STT, OpenAI LLM, ElevenLabs TTS. 60db is available as a
+    # drop-in STT and/or TTS provider (see the sixtydb package).
     # Other providers exist like Cerebras, Cartesia, Groq, Play.ht, Rime, and more
-    # Learn more and pick the best one for your app:
     # https://docs.livekit.io/agents/plugins
+    vad = ctx.proc.userdata["vad"]
     agent = VoicePipelineAgent(
-        vad=ctx.proc.userdata["vad"],
-        stt=deepgram.STT(model=dg_model),
+        vad=vad,
+        stt=_build_stt(participant.kind, vad),
         llm=openai.LLM(model="gpt-4o-mini"),
-        tts=elevenlabs.TTS(),
+        tts=_build_tts(),
         turn_detector=turn_detector.EOUModel(),
         # minimum delay for endpointing, used when turn detector believes the user is done with their turn
         min_endpointing_delay=0.5,
